@@ -1,0 +1,441 @@
+//! `#[derive(Error)]` procedural derive macro implementation.
+
+use std::macros::{
+    Attr, AttrArg, AttrValue, Binding, Code, Error as MacroError, Kind, Spanned, ToCode, TypeInfo,
+    Variant, quote,
+};
+
+enum DisplaySpec {
+    Transparent,
+    Formatted {
+        template: String,
+        extra_args: Vec<String>,
+        pos: i32,
+    },
+}
+
+fn parse_error_attr(attr: &Attr) -> Result<DisplaySpec, MacroError> {
+    if attr.args.is_empty() {
+        return Err(MacroError::at(
+            attr,
+            "#[error(...)] requires a format string or `transparent`",
+        ));
+    }
+    let first = &attr.args[0];
+    if first.value.is_none() && first.key.as_str() == "transparent" {
+        if attr.args.len() > 1 {
+            return Err(MacroError::at(
+                &attr.args[1],
+                "#[error(transparent)] does not accept additional arguments",
+            ));
+        }
+        return Ok(DisplaySpec::Transparent);
+    }
+    let template = first.string()?;
+    let mut extra_args = Vec::new();
+    for i in 1..attr.args.len() {
+        extra_args.push(attr_arg_expr(&attr.args[i]));
+    }
+    Ok(DisplaySpec::Formatted {
+        template,
+        extra_args,
+        pos: first.pos(),
+    })
+}
+
+fn attr_arg_expr(arg: &AttrArg) -> String {
+    if arg.key.as_str().is_empty() {
+        if let Some(AttrValue::Other(rest, _)) = &arg.value {
+            let trimmed = rest.trim();
+            if trimmed.starts_with('.') {
+                return trimmed.to_string();
+            }
+            return format!(".{}", trimmed);
+        }
+    }
+    arg.raw()
+}
+
+fn find_field_binding<'a>(bindings: &'a [Binding], key: &str) -> Option<&'a Binding> {
+    // Match by named field identifier or tuple index (`0`, `1`, ...).
+    for b in bindings.iter() {
+        if let Some(n) = b.field().name() {
+            if n.as_str() == key {
+                return Some(b);
+            }
+        }
+        if b.field().ident().as_str() == key {
+            return Some(b);
+        }
+    }
+    None
+}
+
+// Rewrites leading `.0` / `.field` shorthand in extra format arguments into
+// the corresponding destructured binding name.
+fn rewrite_extra_arg(raw: &str, bindings: &[Binding]) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("self.")
+        .or_else(|| trimmed.strip_prefix('.'));
+    if let Some(rest) = stripped {
+        let mut end = 0usize;
+        let bytes = rest.as_bytes();
+        while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+            end += 1;
+        }
+        if end > 0 {
+            let key = &rest[..end];
+            if let Some(b) = find_field_binding(bindings, key) {
+                let mut out = String::new();
+                out.push_str(b.ident().as_str());
+                out.push_str(&rest[end..]);
+                return out;
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+// Parses a Rust/Fero-style `#[error("...")]` format string, rewriting `{0}`,
+// `{field}`, `{field:?}`, `{0:#x}`, etc. into positional `{}` / `{:spec}`
+// placeholders paired with bound field expressions.
+fn expand_format(
+    template: &str,
+    extra_args: &[String],
+    bindings: &[Binding],
+    pos: i32,
+) -> Result<Code, MacroError> {
+    let bytes = template.as_bytes();
+    let mut rewritten = String::with_capacity(template.len());
+    let mut arg_exprs: Vec<Code> = Vec::new();
+    let mut extra_idx: usize = 0;
+    let mut i: usize = 0;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'{' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                rewritten.push_str("{{");
+                i += 2;
+                continue;
+            }
+            let start = i + 1;
+            let mut j = start;
+            while j < bytes.len() && bytes[j] != b'}' {
+                j += 1;
+            }
+            if j >= bytes.len() {
+                return Err(MacroError {
+                    pos,
+                    msg: "unclosed `{` in #[error(...)] format string".to_string(),
+                });
+            }
+            let inside = &template[start..j];
+            let (target, spec) = inside
+                .find(':')
+                .map_or((inside, ""), |colon| (&inside[..colon], &inside[colon..]));
+
+            if target.is_empty() {
+                if extra_idx >= extra_args.len() {
+                    return Err(MacroError {
+                        pos,
+                        msg: "not enough arguments for `{}` placeholder in #[error(...)]"
+                            .to_string(),
+                    });
+                }
+                let expr = rewrite_extra_arg(extra_args[extra_idx].as_str(), bindings);
+                extra_idx += 1;
+                arg_exprs.push(Code::spanned(expr.as_str(), pos));
+            } else if let Some(binding) = find_field_binding(bindings, target) {
+                arg_exprs.push(binding.to_code());
+            } else if let Ok(arg_num) = target.parse::<usize>() {
+                if arg_num < extra_args.len() {
+                    let expr = rewrite_extra_arg(extra_args[arg_num].as_str(), bindings);
+                    arg_exprs.push(Code::spanned(expr.as_str(), pos));
+                } else {
+                    return Err(MacroError {
+                        pos,
+                        msg: format!(
+                            "no field or argument `{}` found for placeholder in #[error(...)]",
+                            target
+                        ),
+                    });
+                }
+            } else {
+                return Err(MacroError {
+                    pos,
+                    msg: format!(
+                        "unknown field `{}` referenced in #[error(...)] format string",
+                        target
+                    ),
+                });
+            }
+
+            rewritten.push('{');
+            rewritten.push_str(spec);
+            rewritten.push('}');
+            i = j + 1;
+            continue;
+        }
+        if b == b'}' {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'}' {
+                rewritten.push_str("}}");
+                i += 2;
+                continue;
+            }
+            return Err(MacroError {
+                pos,
+                msg: "unmatched `}` in #[error(...)] format string".to_string(),
+            });
+        }
+        let ch = template[i..].chars().next().unwrap();
+        rewritten.push(ch);
+        i += ch.len_utf8();
+    }
+
+    if arg_exprs.is_empty() {
+        Ok(quote! { ::std::fmt::Formatter::write_str(f, #rewritten) })
+    } else {
+        let mut args_code = Code::new();
+        for a in arg_exprs.iter() {
+            args_code.push_str(",");
+            args_code.push(a);
+        }
+        Ok(quote! { ::std::fmt::write(f, ::std::format_args!(#rewritten #args_code)) })
+    }
+}
+
+fn find_source_binding(bindings: &[Binding]) -> Result<Option<usize>, MacroError> {
+    let mut explicit: Option<usize> = None;
+    let mut implicit: Option<usize> = None;
+
+    for (idx, b) in bindings.iter().enumerate() {
+        let f = b.field();
+        let is_from = f.has_attr("from");
+        let is_source = f.has_attr("source");
+        if is_from || is_source {
+            if explicit.is_some() {
+                return Err(MacroError::at(
+                    f,
+                    "duplicate #[source] or #[from] attribute on the same error variant",
+                ));
+            }
+            explicit = Some(idx);
+        } else if f.name().is_some_and(|n| n.as_str() == "source") {
+            implicit = Some(idx);
+        }
+    }
+    Ok(explicit.or(implicit))
+}
+
+fn variant_spec(
+    v: &Variant,
+    type_attr: Option<&Attr>,
+    is_enum: bool,
+) -> Result<DisplaySpec, MacroError> {
+    if is_enum {
+        if let Some(a) = v.find_attr("error") {
+            parse_error_attr(a)
+        } else if let Some(a) = type_attr {
+            parse_error_attr(a)
+        } else {
+            Err(MacroError::at(
+                v,
+                format!(
+                    "missing #[error(\"...\")] attribute on variant `{}`",
+                    v.name()
+                )
+                    .as_str(),
+            ))
+        }
+    } else if let Some(a) = type_attr {
+        parse_error_attr(a)
+    } else {
+        Err(MacroError::at(
+            v,
+            format!("missing #[error(\"...\")] attribute on `{}`", v.name()).as_str(),
+        ))
+    }
+}
+
+/// Derives `std::fmt::Display`, `std::error::Error`, and optional `From<T>`
+/// conversions for custom error enums and structs.
+///
+/// # Attributes
+///
+/// - `#[error("message {field} {0:?}")]` on a struct or enum variant formats the error for
+///   `Display`.
+/// - `#[error(transparent)]` delegates both `Display` and `Error::source()` to a single inner error
+///   field.
+/// - `#[from]` on a single-field struct or variant generates `impl From<Field>` and wires
+///   `Error::source()`.
+/// - `#[source]` (or a field named `source`) wires `Error::source()` without generating `From`.
+///
+/// # Examples
+///
+/// ```fero
+/// use errors::Error;
+///
+/// #[derive(Debug, Error)]
+/// pub enum ConfigError {
+///     #[error("failed to read config: {0}")]
+///     Io(
+///         #[from]
+///         std::io::Error,
+///     ),
+///     #[error("invalid port `{port}` (must be 1..=65535)")]
+///     InvalidPort { port: i32 },
+/// }
+///
+/// let err = ConfigError::InvalidPort { port: 0 };
+/// assert_eq!(err.to_string(), "invalid port `0` (must be 1..=65535)");
+/// ```
+#[derive_macro(Error, attrs = [error, from, source])]
+pub fn derive_error(t: &TypeInfo) -> Result<Code, MacroError> {
+    let mut info = t.clone();
+    info.set_by_ref(true);
+
+    let type_error_attr = info.find_attr("error");
+    let is_enum = info.is_enum();
+
+    // 1. Display implementation
+    let display_body = info.each_variant(|v| {
+        let bindings = v.bindings();
+        let spec = variant_spec(v, type_error_attr, is_enum)?;
+        match spec {
+            DisplaySpec::Transparent => {
+                if bindings.len() != 1 {
+                    return Err(MacroError::at(
+                        v,
+                        "#[error(transparent)] requires exactly one field",
+                    ));
+                }
+                let inner = &bindings[0];
+                Ok(quote! { ::std::fmt::Display::fmt(&#inner, f) }.at(inner))
+            }
+            DisplaySpec::Formatted {
+                template,
+                extra_args,
+                pos,
+            } => expand_format(
+                template.as_str(),
+                extra_args.as_slice(),
+                bindings.as_slice(),
+                pos,
+            ),
+        }
+    })?;
+    let display_impl = info.impl_for(
+        "::std::fmt::Display",
+        quote! {
+            fn fmt(&self, f: &mut ::std::fmt::Formatter<'_>) -> ::std::fmt::Result {
+                #display_body
+            }
+        },
+    );
+
+    // 2. std::error::Error implementation (including source())
+    let source_body = info.each_variant(|v| {
+        let bindings = v.bindings();
+        let spec = variant_spec(v, type_error_attr, is_enum)?;
+        if matches!(spec, DisplaySpec::Transparent) {
+            if bindings.len() != 1 {
+                return Err(MacroError::at(
+                    v,
+                    "#[error(transparent)] requires exactly one field",
+                ));
+            }
+            let inner = &bindings[0];
+            let arg = if is_enum {
+                quote! { #inner }
+            } else {
+                quote! { &#inner }
+            };
+            return Ok(quote! { ::errors::__private::transparent_source(#arg) }.at(inner));
+        }
+        match find_source_binding(bindings.as_slice())? {
+            Some(idx) => {
+                let inner = &bindings[idx];
+                let arg = if is_enum {
+                    quote! { #inner }
+                } else {
+                    quote! { &#inner }
+                };
+                Ok(quote! { ::errors::__private::as_source(#arg) }.at(inner))
+            }
+            None => Ok(quote! { ::std::option::Option::None }),
+        }
+    })?;
+    let error_impl = info.impl_for_with(
+        "::std::error::Error",
+        Code::from_text("::std::fmt::Debug + ::std::fmt::Display + 'static"),
+        quote! {
+            fn source(&self) -> ::std::option::Option<&(dyn ::std::error::Error + 'static)> {
+                #source_body
+            }
+        },
+    );
+
+    // 3. `impl From<T> for Self` for every `#[from]` field
+    let mut from_impls = Code::new();
+    for v in info.variants().iter() {
+        let fields = v.fields();
+        let mut from_idx: Option<usize> = None;
+        for (idx, f) in fields.iter().enumerate() {
+            if f.has_attr("from") {
+                if from_idx.is_some() {
+                    return Err(MacroError::at(
+                        f,
+                        "only one #[from] field is allowed per variant",
+                    ));
+                }
+                from_idx = Some(idx);
+            }
+        }
+        if let Some(idx) = from_idx {
+            if fields.len() != 1 {
+                return Err(MacroError::at(
+                    &fields[idx],
+                    "#[from] is only supported on single-field variants or structs",
+                ));
+            }
+            let f = &fields[idx];
+            let fty = f.ty();
+            let ctor = match v.kind() {
+                Kind::Tuple => {
+                    let path = v.path();
+                    quote! { #path(source) }
+                }
+                Kind::Named => {
+                    let path = v.path();
+                    let fname = f.ident();
+                    quote! { #path { #fname: source } }
+                }
+                Kind::Unit => {
+                    return Err(MacroError::at(
+                        f,
+                        "#[from] cannot be used on a unit variant",
+                    ));
+                }
+            };
+            let impl_gens = info.generics().impl_generics(&Code::new());
+            let self_ty = info.self_type();
+            let wh = info.generics().where_code();
+            let from_impl = quote! {
+                impl #impl_gens ::std::convert::From<#fty> for #self_ty #wh {
+                    fn from(source: #fty) -> Self {
+                        #ctor
+                    }
+                }
+            };
+            from_impls.push(&from_impl);
+        }
+    }
+
+    let mut out = Code::new();
+    out.push(&display_impl);
+    out.push(&error_impl);
+    out.push(&from_impls);
+    Ok(out)
+}

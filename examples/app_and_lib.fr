@@ -1,0 +1,56 @@
+//! End-to-end example showing library-level `#[derive(Error)]` composed with
+//! application-level `Report` + `Context` + `ensure!` / `bail!`.
+
+use errors::{Context, Error, Result, bail, ensure};
+
+#[derive(Debug, Error)]
+enum ConfigError {
+    #[error("failed to read configuration file: {0}")]
+    Io(
+        #[from]
+        std::io::Error,
+    ),
+    #[error("invalid port `{raw}`")]
+    InvalidPort {
+        raw: String,
+        #[source]
+        source: std::num::ParseIntError,
+    },
+    #[error("port `{port}` is outside allowed range 1024..=65535")]
+    PortOutOfRange { port: u16 },
+}
+
+fn parse_port(raw: &str) -> std::result::Result<u16, ConfigError> {
+    let port: u16 = raw.parse().map_err(|source| ConfigError::InvalidPort {
+        raw: raw.to_string(),
+        source,
+    })?;
+    if port < 1024 {
+        return Err(ConfigError::PortOutOfRange { port });
+    }
+    Ok(port)
+}
+
+fn boot_service(env_name: &str, raw_port: Option<&str>) -> Result<u16> {
+    ensure!(!env_name.is_empty(), "environment name must not be empty");
+    let raw = raw_port.with_context(|| format!("missing PORT for `{}`", env_name))?;
+    if raw == "disabled" {
+        bail!("service `{}` is explicitly disabled", env_name);
+    }
+    let port =
+        parse_port(raw).with_context(|| format!("failed to configure `{}` service", env_name))?;
+    Ok(port)
+}
+
+fn main() {
+    match boot_service("api", Some("8080")) {
+        Ok(p) => println!("API service ready on port {}", p),
+        Err(e) => eprintln!("Error: {:?}", e),
+    }
+
+    // Demonstrate rich error chain reporting on failure:
+    if let Err(err) = boot_service("worker", Some("not_a_number")) {
+        println!("\nSingle-line chain (`{{:#}}`):\n  {:#}", err);
+        println!("\nDetailed report (`{{:?}}`):\n{:?}", err);
+    }
+}

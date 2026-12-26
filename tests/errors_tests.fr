@@ -1,0 +1,211 @@
+use std::{error::Error as StdError, io};
+
+use errors::{Context, Error, Report, Result, bail, ensure, report};
+
+#[derive(Debug, Error)]
+#[error("unit error occurred")]
+struct UnitErr;
+
+#[derive(Debug, Error)]
+#[error("bad code {0} (hex 0x{0:x})")]
+struct TupleErr(u32);
+
+#[derive(Debug, Error)]
+#[error("field `{name}` failed: {source}")]
+struct NamedStructErr {
+    name: String,
+    source: io::Error,
+}
+
+#[derive(Debug, Error)]
+#[error(transparent)]
+struct TransparentStructErr(
+    #[from]
+    io::Error,
+);
+
+#[derive(Debug, Error)]
+#[error("generic error wrapping `{value}`")]
+struct GenericErr<T> {
+    value: T,
+}
+
+#[derive(Debug, Error)]
+enum AppError {
+    #[error("I/O error: {0}")]
+    Io(
+        #[from]
+        io::Error,
+    ),
+
+    #[error("invalid port `{port}` (expected {min}..={max})")]
+    InvalidPort { port: i32, min: i32, max: i32 },
+
+    #[error("literal braces {{ok}} for `{0:?}` (len {})", .0.len())]
+    ExtraArg(String),
+
+    #[error("wrapped explicit source")]
+    ExplicitSource {
+        #[source]
+        cause: TupleErr,
+    },
+
+    #[error("wrapped implicit source")]
+    ImplicitSource { source: TupleErr },
+
+    #[error(transparent)]
+    TransparentReport(
+        #[from]
+        Report,
+    ),
+
+    #[error(transparent)]
+    TransparentIo(io::Error),
+
+    #[error("empty variant")]
+    Empty,
+}
+
+#[derive(Debug, Error)]
+#[error("fallback enum message")]
+enum FallbackAttrError {
+    Defaulted,
+    #[error("custom message")]
+    Custom,
+}
+
+#[test]
+fn derive_error_structs_and_display() {
+    assert_eq!(UnitErr.to_string(), "unit error occurred");
+    assert!(UnitErr.source().is_none());
+
+    let te = TupleErr(255);
+    assert_eq!(te.to_string(), "bad code 255 (hex 0xff)");
+    assert!(te.source().is_none());
+
+    let ne = NamedStructErr {
+        name: "host".to_string(),
+        source: io::Error::new(io::ErrorKind::InvalidInput, "bad host"),
+    };
+    assert_eq!(ne.to_string(), "field `host` failed: bad host");
+    assert_eq!(ne.source().unwrap().to_string(), "bad host");
+
+    let io_e = io::Error::new(io::ErrorKind::PermissionDenied, "denied");
+    let tr: TransparentStructErr = io_e.into();
+    assert_eq!(tr.to_string(), "denied");
+    assert!(tr.source().is_none());
+
+    let ge = GenericErr { value: 42 };
+    assert_eq!(ge.to_string(), "generic error wrapping `42`");
+}
+
+#[test]
+fn derive_error_enum_variants_from_and_source() {
+    fn trigger_io() -> std::result::Result<(), AppError> {
+        let e = io::Error::new(io::ErrorKind::NotFound, "missing.txt");
+        Err(e)?
+    }
+
+    let io_err = trigger_io().unwrap_err();
+    assert_eq!(io_err.to_string(), "I/O error: missing.txt");
+    let src = io_err.source().expect("Io variant should expose source");
+    assert_eq!(src.to_string(), "missing.txt");
+    assert_eq!(
+        src.downcast_ref::<io::Error>().unwrap().kind(),
+        io::ErrorKind::NotFound
+    );
+
+    let port = AppError::InvalidPort {
+        port: 70000,
+        min: 1,
+        max: 65535,
+    };
+    assert_eq!(port.to_string(), "invalid port `70000` (expected 1..=65535)");
+    assert!(port.source().is_none());
+
+    let extra = AppError::ExtraArg("hello".to_string());
+    assert_eq!(extra.to_string(), "literal braces {ok} for `\"hello\"` (len 5)");
+
+    let exp = AppError::ExplicitSource { cause: TupleErr(7) };
+    assert_eq!(exp.to_string(), "wrapped explicit source");
+    assert_eq!(exp.source().unwrap().to_string(), "bad code 7 (hex 0x7)");
+
+    let imp = AppError::ImplicitSource {
+        source: TupleErr(9),
+    };
+    assert_eq!(imp.source().unwrap().to_string(), "bad code 9 (hex 0x9)");
+
+    // Transparent Report delegates Display and source().
+    let rep = Report::new(TupleErr(16)).context("outer context");
+    let wrapped: AppError = rep.into();
+    assert_eq!(wrapped.to_string(), "outer context");
+    assert_eq!(
+        wrapped.source().unwrap().to_string(),
+        "bad code 16 (hex 0x10)"
+    );
+
+    let tio = AppError::TransparentIo(io::Error::new(io::ErrorKind::Other, "raw io"));
+    assert_eq!(tio.to_string(), "raw io");
+
+    assert_eq!(AppError::Empty.to_string(), "empty variant");
+
+    assert_eq!(FallbackAttrError::Defaulted.to_string(), "fallback enum message");
+    assert_eq!(FallbackAttrError::Custom.to_string(), "custom message");
+}
+
+#[test]
+fn report_context_macros_and_downcast() {
+    fn inner_fail() -> Result<i32> {
+        let e: std::result::Result<i32, TupleErr> = Err(TupleErr(404));
+        e.context("lookup failed")
+    }
+
+    fn outer_fail(flag: bool) -> Result<i32> {
+        ensure!(flag, "flag must be true");
+        inner_fail().with_context(|| format!("request #{}", 1))
+    }
+
+    let flag_err = outer_fail(false).unwrap_err();
+    assert_eq!(flag_err.to_string(), "flag must be true");
+
+    let chain_err = outer_fail(true).unwrap_err();
+    assert_eq!(chain_err.to_string(), "request #1");
+    assert_eq!(
+        format!("{:#}", chain_err),
+        "request #1: lookup failed: bad code 404 (hex 0x194)"
+    );
+    assert_eq!(chain_err.chain().count(), 3);
+    assert_eq!(
+        chain_err.root_cause().to_string(),
+        "bad code 404 (hex 0x194)"
+    );
+    assert!(chain_err.is::<TupleErr>());
+    assert_eq!(chain_err.downcast_ref::<TupleErr>().unwrap().0, 404);
+
+    // Direct downcast consuming Report
+    let direct = Report::new(TupleErr(500));
+    let recovered = direct.downcast::<TupleErr>().unwrap();
+    assert_eq!(recovered.0, 500);
+
+    // Non-matching downcast returns the original Report
+    let other = Report::new(UnitErr);
+    let kept = other.downcast::<TupleErr>().unwrap_err();
+    assert_eq!(kept.to_string(), "unit error occurred");
+
+    // Option::context and bail! / report!
+    fn option_check(v: Option<i32>) -> Result<i32> {
+        let n = v.context("value missing")?;
+        if n == 0 {
+            bail!("zero is forbidden");
+        }
+        Ok(n)
+    }
+    assert_eq!(option_check(None).unwrap_err().to_string(), "value missing");
+    assert_eq!(option_check(Some(0)).unwrap_err().to_string(), "zero is forbidden");
+    assert_eq!(option_check(Some(7)).unwrap(), 7);
+
+    let r1 = report!("simple");
+    assert_eq!(r1.to_string(), "simple");
+    let r2 = report!(UnitErr);
+    assert_eq!(r2.to_string(), "unit error occurred");
+}

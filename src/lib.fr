@@ -1,0 +1,189 @@
+//! Ergonomic error handling for Fero libraries and applications.
+//!
+//! `errors` provides two complementary layers in one zero-dependency crate:
+//!
+//! - **Library errors (`#[derive(Error)]`)**: Derive `Display`, `std::error::Error` (with automatic
+//!   `source()`), and `From<T>` on custom error enums and structs using `#[error("...")]`,
+//!   `#[error(transparent)]`, `#[from]`, and `#[source]`.
+//! - **Application errors (`Report`, `Context`, `Result`)**: Wrap any error into a dynamic
+//!   [`Report`], attach human-readable layers with [`.context(...)`](Context::context) /
+//!   [`.with_context(...)`](Context::with_context), construct ad-hoc errors via [`report!`],
+//!   [`bail!`], and [`ensure!`], and format clean `Caused by:` chains.
+//!
+//! # Library Quick Start (`#[derive(Error)]`)
+//!
+//! ```fero
+//! use errors::Error;
+//!
+//! #[derive(Debug, Error)]
+//! pub enum ParseError {
+//!     #[error("I/O failure: {0}")]
+//!     Io(
+//!         #[from]
+//!         std::io::Error,
+//!     ),
+//!     #[error("unexpected token `{token}` at line {line}")]
+//!     UnexpectedToken { token: String, line: usize },
+//!     #[error(transparent)]
+//!     Other(
+//!         #[from]
+//!         errors::Report,
+//!     ),
+//! }
+//!
+//! let err = ParseError::UnexpectedToken {
+//!     token: "}".to_string(),
+//!     line: 42,
+//! };
+//! assert_eq!(err.to_string(), "unexpected token `}` at line 42");
+//! ```
+//!
+//! # Application Quick Start (`Report` + `Context`)
+//!
+//! ```fero
+//! use errors::{Context, Result, bail, ensure};
+//!
+//! fn load_port(raw: Option<&str>) -> Result<u16> {
+//!     let s = raw.context("PORT is not configured")?;
+//!     let port: u16 = s
+//!         .parse()
+//!         .with_context(|| format!("invalid PORT value `{}`", s))?;
+//!     ensure!(port >= 1024, "port {} requires root privileges", port);
+//!     if port == 65535 {
+//!         bail!("port 65535 is reserved");
+//!     }
+//!     Ok(port)
+//! }
+//!
+//! assert_eq!(load_port(Some("8080")).unwrap(), 8080);
+//! assert!(load_port(Some("80")).is_err());
+//! assert_eq!(
+//!     format!("{:#}", load_port(Some("abc")).unwrap_err()).starts_with("invalid PORT value `abc`: "),
+//!     true
+//! );
+//! ```
+
+#![deny(missing_docs)]
+
+#[doc(hidden)]
+pub mod __private;
+#[doc(hidden)]
+pub mod derive;
+mod report;
+
+pub use report::{Chain, Context, Report, Result};
+
+pub use self::derive::Error;
+
+/// Constructs an ad-hoc [`Report`] from a string message or format arguments.
+///
+/// # Examples
+///
+/// ```fero
+/// use errors::report;
+///
+/// let err = report!("missing field `{}`", "username");
+/// assert_eq!(err.to_string(), "missing field `username`");
+/// ```
+pub macro_rules! report {
+    ($msg:literal) => {
+        $crate::Report::msg($msg)
+    };
+    ($fmt:expr, $($arg:tt)+) => {
+        $crate::Report::msg(::std::format!($fmt, $($arg)+))
+    };
+    ($err:expr) => {
+        $crate::Report::from($err)
+    };
+}
+
+/// Returns early from the enclosing function with an `Err(Report)`.
+///
+/// # Examples
+///
+/// ```fero
+/// use errors::{Result, bail};
+///
+/// fn check(n: i32) -> Result<()> {
+///     if n < 0 {
+///         bail!("expected non-negative number, got {}", n);
+///     }
+///     Ok(())
+/// }
+///
+/// assert!(check(1).is_ok());
+/// assert_eq!(check(-5).unwrap_err().to_string(), "expected non-negative number, got -5");
+/// ```
+pub macro_rules! bail {
+    ($($arg:tt)+) => {
+        return ::std::result::Result::Err($crate::report!($($arg)+));
+    };
+}
+
+/// Returns early with an `Err(Report)` if `$cond` evaluates to `false`.
+///
+/// # Examples
+///
+/// ```fero
+/// use errors::{Result, ensure};
+///
+/// fn divide(a: i32, b: i32) -> Result<i32> {
+///     ensure!(b != 0, "cannot divide {} by zero", a);
+///     Ok(a / b)
+/// }
+///
+/// assert_eq!(divide(10, 2).unwrap(), 5);
+/// assert_eq!(divide(10, 0).unwrap_err().to_string(), "cannot divide 10 by zero");
+/// ```
+pub macro_rules! ensure {
+    ($cond:expr, $($arg:tt)+) => {
+        if !($cond) {
+            return ::std::result::Result::Err($crate::report!($($arg)+));
+        }
+    };
+}
+
+#[cfg(test)]
+mod tests {
+    use std::macros::TypeInfo;
+
+    use super::*;
+
+    #[test]
+    fn report_chain_and_formatting() {
+        let root = std::io::Error::new(std::io::ErrorKind::NotFound, "no such file");
+        let rep = Report::new(root)
+            .context("failed to read `config.toml`")
+            .context("startup failed");
+
+        assert_eq!(rep.to_string(), "startup failed");
+        assert_eq!(
+            format!("{:#}", rep),
+            "startup failed: failed to read `config.toml`: no such file"
+        );
+        let dbg = format!("{:?}", rep);
+        assert!(dbg.contains("startup failed"));
+        assert!(dbg.contains("Caused by:"));
+        assert!(dbg.contains("0: failed to read `config.toml`"));
+        assert!(dbg.contains("1: no such file"));
+
+        assert_eq!(rep.chain().count(), 3);
+        assert_eq!(rep.root_cause().to_string(), "no such file");
+        assert!(rep.is::<std::io::Error>());
+        assert_eq!(
+            rep.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn derive_error_generates_expected_code() {
+        struct SimpleErr {
+            code: i32,
+        }
+        // Without #[error(...)] attribute, derive_error returns a clear diagnostic.
+        let t = TypeInfo::of::<SimpleErr>();
+        let err = derive::derive_error(&t).unwrap_err();
+        assert!(err.msg.contains("missing #[error"));
+    }
+}

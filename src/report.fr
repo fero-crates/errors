@@ -1,0 +1,324 @@
+//! Dynamic error chain (`Report`), `Chain` iterator, and `Context` extension trait.
+
+use std::{
+    error::Error as StdError,
+    fmt::{self, Debug, Display, Formatter},
+};
+
+/// A type alias for `std::result::Result<T, Report>` (with an optional custom
+/// error type `E`).
+pub type Result<T, E = Report> = std::result::Result<T, E>;
+
+struct MessageError<M> {
+    msg: M,
+}
+
+impl<M: Display> Display for MessageError<M> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        Display::fmt(&self.msg, f)
+    }
+}
+
+impl<M: Debug> Debug for MessageError<M> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        Debug::fmt(&self.msg, f)
+    }
+}
+
+impl<M: Display + Debug + 'static> StdError for MessageError<M> {}
+
+struct ContextError<C> {
+    context: C,
+    source: Box<dyn StdError + Send + Sync + 'static>,
+}
+
+impl<C: Display> Display for ContextError<C> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        Display::fmt(&self.context, f)
+    }
+}
+
+impl<C: Display> Debug for ContextError<C> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ContextError")
+            .field("context", &format!("{}", self.context))
+            .field("source", &self.source)
+            .finish()
+    }
+}
+
+impl<C: Display + 'static> StdError for ContextError<C> {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        Some(&*self.source)
+    }
+}
+
+/// A dynamic, context-preserving error wrapper for application-level error
+/// handling (modeled after Rust's `anyhow::Error`).
+///
+/// Any error implementing `std::error::Error + Send + Sync + 'static` converts
+/// into `Report` automatically via `?`. Attach human-readable layers with
+/// [`Report::context`] or the [`Context`] trait, and inspect the cause chain
+/// via [`Report::chain`], [`Report::root_cause`], or [`Report::downcast_ref`].
+///
+/// # Formatting
+///
+/// - `{}` prints the outermost error message.
+/// - `{:#}` prints the full chain on a single line (`outer: middle: root`).
+/// - `{:?}` prints a multi-line report with a `Caused by:` section.
+/// - `{:#?}` prints the debug representation of the underlying error.
+pub struct Report {
+    inner: Box<dyn StdError + Send + Sync + 'static>,
+}
+
+impl Report {
+    /// Creates a new `Report` wrapping any `std::error::Error + Send + Sync + 'static`.
+    pub fn new<E: StdError + Send + Sync + 'static>(error: E) -> Report {
+        Report {
+            inner: Box::new(error),
+        }
+    }
+
+    /// Creates a new ad-hoc `Report` from a printable message.
+    ///
+    /// # Examples
+    ///
+    /// ```fero
+    /// use errors::Report;
+    ///
+    /// let err = Report::msg("configuration file is missing");
+    /// assert_eq!(err.to_string(), "configuration file is missing");
+    /// ```
+    pub fn msg<M: Display + Debug + Send + Sync + 'static>(message: M) -> Report {
+        Report {
+            inner: Box::new(MessageError { msg: message }),
+        }
+    }
+
+    /// Creates a `Report` directly from an already-boxed dynamic error.
+    pub fn from_boxed(error: Box<dyn StdError + Send + Sync + 'static>) -> Report {
+        Report { inner: error }
+    }
+
+    /// Wraps this report with an additional context layer.
+    ///
+    /// # Examples
+    ///
+    /// ```fero
+    /// use errors::Report;
+    ///
+    /// let err = Report::msg("connection refused").context("failed to reach auth service");
+    /// assert_eq!(err.to_string(), "failed to reach auth service");
+    /// assert_eq!(
+    ///     format!("{:#}", err),
+    ///     "failed to reach auth service: connection refused"
+    /// );
+    /// ```
+    pub fn context<C: Display + Send + Sync + 'static>(self, context: C) -> Report {
+        Report {
+            inner: Box::new(ContextError {
+                context,
+                source: self.inner,
+            }),
+        }
+    }
+
+    /// Returns the immediate lower-level source of this error, if any.
+    pub fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        self.inner.source()
+    }
+
+    /// Returns an iterator over the full chain of errors, starting with the
+    /// outermost error and walking through `std::error::Error::source`.
+    pub fn chain(&self) -> Chain<'_> {
+        Chain {
+            current: Some(&*self.inner),
+        }
+    }
+
+    /// Returns the deepest underlying cause in this error's chain.
+    pub fn root_cause(&self) -> &(dyn StdError + 'static) {
+        let mut cur: &(dyn StdError + 'static) = &*self.inner;
+        while let Some(next) = cur.source() {
+            cur = next;
+        }
+        cur
+    }
+
+    /// Returns `true` if any error in the chain has concrete type `E`.
+    pub fn is<E: StdError + 'static>(&self) -> bool {
+        self.downcast_ref::<E>().is_some()
+    }
+
+    /// Attempts to downcast to a concrete error type `E`, walking through any
+    /// attached context layers.
+    pub fn downcast_ref<E: StdError + 'static>(&self) -> Option<&E> {
+        for cause in self.chain() {
+            if let Some(found) = cause.downcast_ref::<E>() {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    /// Attempts to mutably downcast the outermost error to concrete type `E`.
+    pub fn downcast_mut<E: StdError + 'static>(&mut self) -> Option<&mut E> {
+        self.inner.downcast_mut::<E>()
+    }
+
+    /// Attempts to downcast and consume the outermost error into `E`, returning
+    /// the original `Report` on mismatch.
+    pub fn downcast<E: StdError + Send + Sync + 'static>(self) -> std::result::Result<E, Report> {
+        match self.inner.downcast::<E>() {
+            Ok(boxed) => Ok(*boxed),
+            Err(orig) => Err(Report { inner: orig }),
+        }
+    }
+
+    /// Returns a reference to the outermost error as `&(dyn std::error::Error + 'static)`.
+    #[inline]
+    pub fn as_dyn_error(&self) -> &(dyn StdError + 'static) {
+        &*self.inner
+    }
+
+    /// Consumes this `Report` and returns the underlying boxed error trait object.
+    #[inline]
+    pub fn into_boxed_dyn_error(self) -> Box<dyn StdError + Send + Sync + 'static> {
+        self.inner
+    }
+}
+
+impl<E: StdError + Send + Sync + 'static> From<E> for Report {
+    fn from(error: E) -> Report {
+        Report::new(error)
+    }
+}
+
+impl Display for Report {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        Display::fmt(&*self.inner, f)?;
+        if f.alternate() {
+            let mut cur = self.inner.source();
+            while let Some(cause) = cur {
+                f.write_str(": ")?;
+                Display::fmt(cause, f)?;
+                cur = cause.source();
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Debug for Report {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        if f.alternate() {
+            return Debug::fmt(&*self.inner, f);
+        }
+        Display::fmt(&*self.inner, f)?;
+        if let Some(first_cause) = self.inner.source() {
+            f.write_str("\n\nCaused by:")?;
+            let mut cur = Some(first_cause);
+            let mut idx = 0usize;
+            while let Some(cause) = cur {
+                let text = format!("{}", cause);
+                let mut lines = text.lines();
+                if let Some(first_line) = lines.next() {
+                    write!(f, "\n    {}: {}", idx, first_line)?;
+                    for line in lines {
+                        write!(f, "\n       {}", line)?;
+                    }
+                } else {
+                    write!(f, "\n    {}: ", idx)?;
+                }
+                idx += 1;
+                cur = cause.source();
+            }
+        }
+        Ok(())
+    }
+}
+
+/// An iterator over the chain of causes of a [`Report`].
+#[derive(Clone)]
+pub struct Chain<'a> {
+    current: Option<&'a (dyn StdError + 'static)>,
+}
+
+impl<'a> Iterator for Chain<'a> {
+    type Item = &'a (dyn StdError + 'static);
+
+    fn next(&mut self) -> Option<&'a (dyn StdError + 'static)> {
+        let cur = self.current?;
+        self.current = cur.source();
+        Some(cur)
+    }
+}
+
+impl<'a> Debug for Chain<'a> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let mut list = f.debug_list();
+        let mut cur = self.current;
+        while let Some(err) = cur {
+            list.entry(&format!("{}", err));
+            cur = err.source();
+        }
+        list.finish()
+    }
+}
+
+/// Extension trait adding `.context(...)` and `.with_context(...)` to `Result`
+/// and `Option` values.
+///
+/// # Examples
+///
+/// ```fero
+/// use errors::{Context, Result};
+///
+/// fn parse_port(raw: Option<&str>) -> Result<u16> {
+///     let text = raw.context("missing PORT setting")?;
+///     text.parse::<u16>()
+///         .with_context(|| format!("invalid port `{}`", text))
+/// }
+///
+/// assert_eq!(parse_port(Some("8080")).unwrap(), 8080);
+/// assert!(parse_port(None).is_err());
+/// assert_eq!(
+///     parse_port(Some("abc")).unwrap_err().to_string(),
+///     "invalid port `abc`"
+/// );
+/// ```
+pub trait Context<T, E> {
+    /// Wraps the error value (or converts `None`) with an additional context
+    /// message.
+    fn context<C: Display + Send + Sync + 'static>(self, context: C) -> Result<T>;
+
+    /// Lazily evaluates `f` to wrap the error value (or convert `None`) only
+    /// when an error actually occurs.
+    fn with_context<C: Display + Send + Sync + 'static, F: FnOnce() -> C>(self, f: F) -> Result<T>;
+}
+
+impl<T, E: Into<Report>> Context<T, E> for std::result::Result<T, E> {
+    fn context<C: Display + Send + Sync + 'static>(self, context: C) -> Result<T> {
+        match self {
+            Ok(v) => Ok(v),
+            Err(e) => Err(e.into().context(context)),
+        }
+    }
+
+    fn with_context<C: Display + Send + Sync + 'static, F: FnOnce() -> C>(self, f: F) -> Result<T> {
+        match self {
+            Ok(v) => Ok(v),
+            Err(e) => Err(e.into().context(f())),
+        }
+    }
+}
+
+impl<T> Context<T, ()> for Option<T> {
+    fn context<C: Display + Send + Sync + 'static>(self, context: C) -> Result<T> {
+        self.ok_or_else(|| Report::msg(format!("{}", context)))
+    }
+
+    fn with_context<C: Display + Send + Sync + 'static, F: FnOnce() -> C>(self, f: F) -> Result<T> {
+        self.ok_or_else(|| Report::msg(format!("{}", f())))
+    }
+}

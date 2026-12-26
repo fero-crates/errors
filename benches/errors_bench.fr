@@ -1,0 +1,41 @@
+use std::{bench::Bencher, io};
+
+use errors::{Context, Error, Report, Result};
+
+#[derive(Debug, Error)]
+enum BenchErr {
+    #[error("I/O error: {0}")]
+    Io(
+        #[from]
+        io::Error,
+    ),
+    #[error("invalid code `{code}`")]
+    Code { code: u32 },
+}
+
+#[bench]
+fn bench_derive_display(b: &mut Bencher) {
+    let err = BenchErr::Code { code: 404 };
+    b.iter(|| err.to_string());
+}
+
+#[bench]
+fn bench_report_context_chain(b: &mut Bencher) {
+    b.iter(|| {
+        let res: Result<()> = Err(BenchErr::Code { code: 500 })
+            .context("service call failed")
+            .context("handler failed");
+        res.unwrap_err().chain().count()
+    });
+}
+
+#[bench]
+fn bench_report_format_debug(b: &mut Bencher) {
+    let rep = Report::new(BenchErr::Io(io::Error::new(
+        io::ErrorKind::NotFound,
+        "missing",
+    )))
+    .context("reading config")
+    .context("startup");
+    b.iter(|| format!("{:?}", rep));
+}

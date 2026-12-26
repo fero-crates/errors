@@ -1,0 +1,38 @@
+//! Internal runtime helpers used by `#[derive(Error)]`. Not part of the public API.
+
+use std::error::Error as StdError;
+
+use crate::Report;
+
+/// Converts a concrete error, boxed trait object, or [`Report`] into a
+/// `&(dyn std::error::Error + 'static)` reference for `Error::source()`.
+pub trait AsDynError {
+    /// Returns a dynamic error reference for `self`.
+    fn as_dyn_error(&self) -> &(dyn StdError + 'static);
+}
+
+impl<T: StdError + 'static> AsDynError for T {
+    #[inline]
+    fn as_dyn_error(&self) -> &(dyn StdError + 'static) {
+        self
+    }
+}
+
+impl AsDynError for Report {
+    #[inline]
+    fn as_dyn_error(&self) -> &(dyn StdError + 'static) {
+        self.as_dyn_error()
+    }
+}
+
+/// Helper used by `#[error(transparent)]` to delegate `Error::source()`.
+#[inline]
+pub fn transparent_source<T: AsDynError + ?Sized>(err: &T) -> Option<&(dyn StdError + 'static)> {
+    err.as_dyn_error().source()
+}
+
+/// Helper used by `#[source]` / `#[from]` to return `Some(err.as_dyn_error())`.
+#[inline]
+pub fn as_source<T: AsDynError + ?Sized>(err: &T) -> Option<&(dyn StdError + 'static)> {
+    Some(err.as_dyn_error())
+}

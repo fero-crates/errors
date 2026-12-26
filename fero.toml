@@ -1,0 +1,12 @@
+[package]
+name = "errors"
+version = "0.1.0"
+description = "Ergonomic error handling for Fero: #[derive(Error)] for libraries and rich Report/Context error chains for applications"
+license = "MIT"
+repository = "https://github.com/fero-crates/errors"
+authors = ["Fero Contributors"]
+categories = ["development-tools", "data-structures"]
+keywords = ["error", "errors", "derive", "context", "report"]
+
+[doc]
+all-features = true
