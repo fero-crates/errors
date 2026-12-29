@@ -1,6 +1,6 @@
 [package]
 name = "errors"
-version = "0.1.0"
+version = "0.1.1"
 description = "Ergonomic error handling for Fero: #[derive(Error)] for libraries and rich Report/Context error chains for applications"
 license = "MIT"
 repository = "https://github.com/fero-crates/errors"
