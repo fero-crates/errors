@@ -195,7 +195,9 @@ fn expand_format(
     }
 
     if arg_exprs.is_empty() {
-        Ok(quote! { ::std::fmt::Formatter::write_str(f, #rewritten) })
+        // Nothing to format: write the text itself, with the braces unescaped.
+        let text = rewritten.replace("{{", "{").replace("}}", "}");
+        Ok(quote! { ::std::fmt::Formatter::write_str(f, #text) })
     } else {
         let mut args_code = Code::new();
         for a in arg_exprs.iter() {

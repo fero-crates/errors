@@ -77,6 +77,9 @@ pub use self::derive::Error;
 
 /// Constructs an ad-hoc [`Report`] from a string message or format arguments.
 ///
+/// A string literal is a format string, as in `format!`: `{name}` is replaced by the variable,
+/// and literal braces are written `{{` and `}}`.
+///
 /// # Examples
 ///
 /// ```fero
@@ -84,10 +87,13 @@ pub use self::derive::Error;
 ///
 /// let err = report!("missing field `{}`", "username");
 /// assert_eq!(err.to_string(), "missing field `username`");
+///
+/// let field = "username";
+/// assert_eq!(report!("missing field `{field}`").to_string(), "missing field `username`");
 /// ```
 pub macro_rules! report {
     ($msg:literal) => {
-        $crate::Report::msg($msg)
+        $crate::Report::msg(::std::format!($msg))
     };
     ($fmt:expr, $($arg:tt)+) => {
         $crate::Report::msg(::std::format!($fmt, $($arg)+))
